@@ -1,0 +1,31 @@
+data/
+weights/
+__pycache__/
+detectron/
+exp/
+tools/
+TORCH_HOME/
+TRANSFORMERS_CACHE/
+vis_for_film/
+vis_output/
+vis_output1/
+*.pth
+*.pt
+*.cache
+*.txt
+*.sh
+
+# 日志与输出
+logs/
+output/
+runs/
+*.log
+
+# Python 缓存
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# IDE 配置
+.vscode/
+.idea/

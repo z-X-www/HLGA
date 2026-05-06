@@ -1,0 +1,6 @@
+{
+  "combine_datasets": ["shanghaitech"],
+  "combine_datasets_val": ["shanghaitech"],
+  "shanghaitech_vid_path" : "data/shanghaitech",
+  "shanghaitech_ann_path" : "data/shanghaitech/annotations"
+}

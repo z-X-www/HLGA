@@ -1,0 +1,6 @@
+{
+  "combine_datasets": ["ubnormal"],
+  "combine_datasets_val": ["ubnormal"],
+  "ubnormal_vid_path" : "data/UBnormal",
+  "ubnormal_ann_path" : "data/UBnormal/annotations"
+}

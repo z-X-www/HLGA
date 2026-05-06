@@ -1,0 +1,6 @@
+{
+  "combine_datasets": ["chad"],
+  "combine_datasets_val": ["chad"],
+  "chad_vid_path" : "data/CHAD",
+  "chad_ann_path" : "data/CHAD/annotations"
+}
