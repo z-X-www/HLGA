@@ -535,7 +535,7 @@ class TransformerEncoder(nn.Module):
         # ==========================================
         for i, layer in enumerate(self.layers):
             if i not in active_adapter_layers:
-                layer.text_ancohr = None  # 彻底删除该层的跨模态适配器
+                layer.text_anchor = None  # 彻底删除该层的跨模态适配器
                 
         self.num_layers = num_layers
         self.norm = norm
@@ -657,7 +657,7 @@ class TransformerDecoder(nn.Module):
 class TransformerEncoderLayer(nn.Module):
     def __init__(
         self, d_model, nhead, dim_feedforward=2048, dropout=0.1, activation="relu", 
-        use_text_ancohr=True, text_reduction=4 # <--- [新增超参数]
+        use_text_anchor=True, text_reduction=4 # <--- [新增超参数]
     ):
         super().__init__()
         self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
@@ -672,7 +672,7 @@ class TransformerEncoderLayer(nn.Module):
         self.norm2 = nn.LayerNorm(d_model)
         self.activation = _get_activation_fn(activation)
         
-        self.text_ancohr = TextGuidedSpatialAnchor(d_model, reduction=text_reduction) if use_text_ancohr else None
+        self.text_anchor = TextGuidedSpatialAnchor(d_model, reduction=text_reduction) if use_text_anchor else None
 
     def with_pos_embed(self, tensor, pos: Optional[Tensor]):
         return tensor if pos is None else tensor + pos
@@ -703,7 +703,7 @@ class TransformerEncoderLayer(nn.Module):
         # ==========================================
         # 2. [新增核心]：基于纯净文本的深层语义锚定与视觉纠偏
         # ==========================================
-        if self.text_ancohr is not None and pure_text_feat is not None and text_len > 0:
+        if self.text_anchor is not None and pure_text_feat is not None and text_len > 0:
             # a) 拆分序列：分离视觉和已经被污染的内部文本特征
             # src 形状: [HW + L, B, D]
             visual_len = src.shape[0] - text_len
@@ -711,7 +711,7 @@ class TransformerEncoderLayer(nn.Module):
             inner_text_part = src[visual_len:] # [L, B, D]
             
             # b) 仅对视觉特征进行纠偏，引入外部纯净文本(pure_text_feat)作为导师
-            adapted_visual = self.text_ancohr(visual_part, pure_text_feat)
+            adapted_visual = self.text_anchor(visual_part, pure_text_feat)
             
             # c) 重新拼合，送入下一层
             src = torch.cat([adapted_visual, inner_text_part], dim=0)

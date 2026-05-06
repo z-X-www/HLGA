@@ -431,7 +431,7 @@ def adjust_training_strategy(model, args, epoch):
         # -----------------------------------------------------
         if any(k in name for k in ["backbone", "transformer.encoder", "text_encoder", "encoder", "input_proj", "time_embed"]):
             # 白名单拦截：因为 TGSA 嵌在 Encoder 深层，必须在此处强制解冻
-            if any(k in name for k in ["text_ancohr", "film"]):
+            if any(k in name for k in ["text_anchor", "film"]):
                 p.requires_grad = True
                 # 记录被激活的模块名用于 Print
                 if epoch == 0: active_modules.append(name)
@@ -441,7 +441,7 @@ def adjust_training_strategy(model, args, epoch):
         # -----------------------------------------------------
         # Group B: 始终训练的新模块 (如果 TGSA/TGFM 定义在 Encoder 外部)
         # -----------------------------------------------------
-        elif any(k in name for k in ["text_ancohr", "film"]):
+        elif any(k in name for k in ["text_anchor", "film"]):
             p.requires_grad = True
             if epoch == 0: active_modules.append(name)
 

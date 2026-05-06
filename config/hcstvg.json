@@ -1,6 +1,0 @@
-{
-  "combine_datasets": ["hcstvg"],
-  "combine_datasets_val": ["hcstvg"],
-  "hcstvg_vid_path" : "/root/wzx/CGSTVG/data/hc-stvg/v1_video",
-  "hcstvg_ann_path" : "/root/wzx/CGSTVG/data/hc-stvg/annos"
-}
