@@ -120,7 +120,7 @@ class PostProcess(nn.Module):
 def build_postprocessors(args, dataset_name) -> Dict[str, nn.Module]:
     postprocessors: Dict[str, nn.Module] = {"bbox": PostProcess()}
 
-    if dataset_name in ["vidstg", "hcstvg", "ubnormal", "shanghaitech", "chad"]:
+    if dataset_name in ["ubnormal", "shanghaitech", "chad"]:
         postprocessors[dataset_name] = PostProcessSTVG()
 
     return postprocessors

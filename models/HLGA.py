@@ -19,6 +19,10 @@ from util.misc import NestedTensor
 from .backbone import build_backbone
 from .transformer import build_transformer
 
+from .lora import LoRAMultiheadAttention
+from .adapter import AdapterMHAWrapper, AdapterLinearWrapper
+from .LCMG import LiquidCrossModalGate
+
 
 class MLP(nn.Module):
     """Very simple multi-layer perceptron (also called FFN)"""
@@ -40,45 +44,6 @@ class MLP(nn.Module):
             if self.dropout and i < self.num_layers:
                 x = self.dropout(x)
         return x
-
-
-class TextGuidedFiLM(nn.Module):
-    def __init__(self, d_model):
-        super().__init__()
-        # 1. 对文本进行投影，提取条件特征
-        self.text_proj = nn.Sequential(
-            nn.Linear(d_model, d_model),
-            nn.ReLU(),
-            nn.Linear(d_model, d_model)
-        )
-        
-        # 2. 生成缩放系数 Gamma 和平移系数 Beta
-        self.film_scale = nn.Linear(d_model, d_model)
-        self.film_shift = nn.Linear(d_model, d_model)
-
-        # === 学术界标准操作：Zero-Initialization ===
-        # 保证在训练初始阶段，该模块对原特征不产生任何破坏
-        nn.init.zeros_(self.film_scale.weight)
-        nn.init.zeros_(self.film_scale.bias)
-        nn.init.zeros_(self.film_shift.weight)
-        nn.init.zeros_(self.film_shift.bias)
-
-    def forward(self, visual_feat, text_global):
-        """
-        visual_feat: [HW, B*T, D] (Encoder 的视觉输出，已融合 slow 和 fast)
-        text_global: [B*T, D]     (纯净文本的全局特征)
-        """
-        # 提取文本调制信号
-        condition = self.text_proj(text_global) # [B*T, D]
-        
-        # 生成 gamma 和 beta，并扩充维度以适配 visual_feat 的 HW 维度
-        gamma = self.film_scale(condition).unsqueeze(0) # [1, B*T, D]
-        beta = self.film_shift(condition).unsqueeze(0)  # [1, B*T, D]
-        
-        # 执行残差调制
-        modulated_visual = visual_feat * (1.0 + gamma) + beta
-        
-        return modulated_visual
 
 class HLGA(nn.Module):
     """This is the HLGA module that performs spatio-temporal video grounding"""
@@ -129,7 +94,7 @@ class HLGA(nn.Module):
         self.sted = sted
         if sted:
             self.sted_embed = MLP(hidden_dim, hidden_dim, 2, 2, dropout=0.5)
-        self.film = TextGuidedFiLM(hidden_dim) if use_tgfm else None
+        self.lcmg = LiquidCrossModalGate(hidden_dim) if use_tgfm else None
         self.use_tgfm = use_tgfm
 
     def forward(
@@ -244,9 +209,6 @@ class HLGA(nn.Module):
 
         else:
             assert memory_cache is not None
-            # ====================================================================
-            # [SOTA 创新：文本引导的时空特征动态调制 FiLM]
-            # ====================================================================
             img_mem_full = memory_cache["img_memory"]      # [HW+L, B*T, D]
             if self.use_tgfm:
                 text_pure = memory_cache["text_memory_pure"]   # [L, B, D] 或 [L, B*T, D]
@@ -260,25 +222,37 @@ class HLGA(nn.Module):
                 visual_part = img_mem_full[:HW_len]            # [HW, B*T, D]
                 text_part = img_mem_full[HW_len:]              # [L, B*T, D]
                 
-                # 3. 提取全局纯净文本特征，并对齐 B*T 维度
+                # 3. 提取全局纯净文本特征，并精确计算视频帧数 (t_frames)
                 text_global = text_pure.max(dim=0)[0]          # [B, D] 或 [B*T, D]
+                
                 if text_global.shape[0] != bt:
                     b_size = text_global.shape[0]
-                    t_frames = bt // b_size
-                    # [B, D] -> [B, 1, D] -> [B, T, D] -> [B*T, D]
+                    t_frames = bt // b_size                    # 获取精确的时序长度 T_len
+                    # 对齐 B*T 维度: [B, D] -> [B, 1, D] -> [B, T, D] -> [B*T, D]
                     text_global = text_global.unsqueeze(1).repeat(1, t_frames, 1).view(bt, d_model)
+                else:
+                    # 兜底逻辑：如果 text_pure 进来的已经是 [L, B*T, D]
+                    # 我们借助模型中通常存在的 self.video_max_len 或 self.video_max_len_train 获取
+                    t_frames = getattr(self, 'video_max_len', 1) 
+                    # 如果上面的获取失败，也可以反向推导: b_size = bt // t_frames
                     
-                # 4. 执行 FiLM 调制 (过滤视觉噪声)
-                modulated_visual = self.film(visual_part, text_global)
+                # 4. 执行液态调制 (过滤视觉背景噪声)
+                # 传入 t_frames 启动液态时序演进
+                modulated_visual = self.lcmg(visual_part, text_global, T_len=t_frames)
                 
-                # 【修正接口 1】将需要可视化的张量挂载到模型自身
+                # 5. 【修正接口 1】将需要可视化的张量挂载到模型自身
                 if not self.training: # 只在测试/推理时保存，省显存
                     self.saved_modulated_visual = modulated_visual.detach().cpu()
-                    # 提取 Gamma，提取纯净的 condition 作为输入
-                    condition = self.film.text_proj(text_global) 
-                    self.saved_film_gamma = self.film.film_scale(condition).detach().cpu()
-                # 5. 重新拼合调制后的视觉特征与未修改的文本特征
+                    # 你的老代码中，试图获取文本投影作为 condition。
+                    # 现在，Gamma 已经融入了更高级的液态隐状态演进，
+                    # 我们直接读取液态算子内部缓存好的、包含了文本+视觉历史记忆的动态 Gamma。
+                    self.saved_film_gamma = self.lcmg.saved_gamma 
+                    
+                # 6. 重新拼合调制后的视觉特征与未修改的文本特征
                 img_mem_to_decoder = torch.cat([modulated_visual, text_part], dim=0)
+                
+                # 更新 memory_cache 以供 Decoder 使用
+                memory_cache["img_memory"] = img_mem_to_decoder
             else:
                 img_mem_to_decoder = img_mem_full
             hs = self.transformer(
@@ -577,6 +551,41 @@ def build(args):
         fast_mode=args.fast_mode,
         sted=args.sted,
     )
+    # ====================================================================
+    # 🌟 [LoRA 动态注入]: 在模型实例化后、返回给 main 函数前进行“微创手术”
+    # ====================================================================
+    if getattr(args, 'use_lora', False):
+        print("\n  >>> [LoRA] 正在向 Transformer Encoder 动态注入 LoRA 旁路...")
+        # 遍历 Encoder 中的每一层
+        for i, layer in enumerate(model.transformer.encoder.layers):
+            # 将每一层的 self_attn 替换为加了 LoRA 的包装器
+            layer.self_attn = LoRAMultiheadAttention(
+                original_mha=layer.self_attn, 
+                r=8, 
+                lora_alpha=16
+            )
+        print(f"  >>> [LoRA] 成功注入！共替换了 {len(model.transformer.encoder.layers)} 层自注意力机制。\n")
+    # ====================================================================
+    
+    # ====================================================================
+    # 🌟 [Adapter 动态注入]: 经典 Houlsby 架构插入
+    # ====================================================================
+    if getattr(args, 'use_adapter', False):
+        print("\n  >>> [Adapter] 正在向 Transformer Encoder 动态注入 Adapter 瓶颈层...")
+        for i, layer in enumerate(model.transformer.encoder.layers):
+            # 1. 在注意力层之后注入 Adapter
+            layer.self_attn = AdapterMHAWrapper(
+                original_mha=layer.self_attn, 
+                bottleneck_dim=64  # 业界通常设为 64 或 d_model 的 1/4
+            )
+            # 2. 在 FFN 网络之后注入 Adapter
+            layer.linear2 = AdapterLinearWrapper(
+                original_linear=layer.linear2, 
+                bottleneck_dim=64
+            )
+        print(f"  >>> [Adapter] 成功注入！共插入 {len(model.transformer.encoder.layers)*2} 个 Adapter 模块。\n")
+
+
     weight_dict = {
         "loss_bbox": args.bbox_loss_coef,
         "loss_giou": args.giou_loss_coef,

@@ -53,8 +53,6 @@ from torch.utils.data import ConcatDataset, DataLoader, DistributedSampler
 import util.dist as dist
 import util.misc as utils
 from datasets import build_dataset
-from datasets.vidstg_eval import VidSTGEvaluator
-from datasets.hcstvg_eval import HCSTVGEvaluator
 from datasets.ubnormal_eval import UBNORMALEvaluator
 from datasets.chad_eval import CHADEvaluator
 from datasets.shanghaitech_eval import SHANGHAITECHEvaluator
@@ -251,6 +249,18 @@ def get_args_parser():
         help="whether to use tgfm"
     )
 
+    parser.add_argument(
+        "--use_lora",
+        action="store_true",
+        help="whether to use lora"
+    )
+
+    parser.add_argument(
+        "--use_adapter",
+        action="store_true",
+        help="whether to use adapter"
+    )
+
     parser.add_argument("--tgsa_layer", default=[3, 5], type=list)
 
     # Loss coefficients
@@ -398,24 +408,21 @@ def get_args_parser():
     )
     return parser
 
-import torch
-
-import torch
 
 def adjust_training_strategy(model, args, epoch):
     """
-    [HLGA / TG-STVG] Training Strategy:
-    1. 新模块 (TGSA, TGFM, Gating) 享受 Warm-up 高学习率，随后降为 Fine-tune。
-    2. 预训练基线 (Decoder, Bbox/Sted Head) 从 Epoch 0 解冻，全程使用低学习率保护，防止灾难性遗忘。
+    [HLGA + LoRA] Training Strategy:
+    1. 新模块 (TGSA, TGFM, Gating, LoRA) 享受 Warm-up 高学习率，随后降为 Fine-tune。
+    2. 预训练基线 (Decoder, Bbox/Sted Head) 从 Epoch 0 解冻，全程低学习率保护。
     3. 预训练基座 (Encoder, Backbone) 严格冻结。
-    4. [重要防护]：防止嵌在 Encoder 内部的 TGSA 被外部的冻结逻辑误杀。
+    4. [核心修复]：把嵌在 Encoder 内部的 lora 捞出来解冻！
     """
     model_without_ddp = model.module if hasattr(model, 'module') else model
     
     # === 策略配置 ===
     WARMUP_EPOCHS = 5
-    LR_WARMUP = getattr(args, 'lr_warmup', 1e-4)        # 热身期 LR (如 1e-4)
-    LR_FINETUNE = getattr(args, 'lr_finetune', 1e-5)    # 微调期 LR (如 1e-5)
+    LR_WARMUP = getattr(args, 'lr_warmup', 1e-4)        # 热身期 LR: 1e-4
+    LR_FINETUNE = getattr(args, 'lr_finetune', 5e-5)    # 微调期 LR: 5e-5 (按你的要求改成了5e-5)
     
     print(f"\n[Epoch {epoch}] Adjusting Training Strategy...")
 
@@ -430,18 +437,17 @@ def adjust_training_strategy(model, args, epoch):
         # Group A: 永远冻结的预训练基座 (Backbone, Encoder, Text)
         # -----------------------------------------------------
         if any(k in name for k in ["backbone", "transformer.encoder", "text_encoder", "encoder", "input_proj", "time_embed"]):
-            # 白名单拦截：因为 TGSA 嵌在 Encoder 深层，必须在此处强制解冻
-            if any(k in name for k in ["text_anchor", "film"]):
+            # 【关键修改】：白名单拦截，加入 "lora"
+            if any(k in name for k in ["text_anchor", "film", "lora", "adapter", "lcmg"]):
                 p.requires_grad = True
-                # 记录被激活的模块名用于 Print
                 if epoch == 0: active_modules.append(name)
             else: 
                 p.requires_grad = False
             
         # -----------------------------------------------------
-        # Group B: 始终训练的新模块 (如果 TGSA/TGFM 定义在 Encoder 外部)
+        # Group B: 始终训练的新模块 (如果定义在外部)
         # -----------------------------------------------------
-        elif any(k in name for k in ["text_anchor", "film"]):
+        elif any(k in name for k in ["text_anchor", "film", "lora", "adapter", "lcmg"]):
             p.requires_grad = True
             if epoch == 0: active_modules.append(name)
 
@@ -471,17 +477,15 @@ def adjust_training_strategy(model, args, epoch):
         
     if epoch == 0:
         print(f"  >>> Stage: {stage}")
-        print(f"  >>> Active New Modules: {active_modules}")
+        # 这里你可以看到终端打印出所有的 lora_A_q, lora_B_q 等，确保它们被激活了
+        # print(f"  >>> Active New Modules: {active_modules}") 
 
     # =========================================================
     # 3. 构建参数组 (解耦学习率 + 解耦 Weight Decay)
     # =========================================================
-    new_decay = []
-    new_no_decay = []
-    veteran_decay = []
-    veteran_no_decay = []
+    new_decay, new_no_decay = [], []
+    veteran_decay, veteran_no_decay = [], []
     
-    # 1D 张量 (Bias, LayerNorm weight) 免衰减，提升小样本下的稳定性
     def check_no_decay(name, param):
         return param.ndim < 2 or 'bias' in name or 'norm' in name
 
@@ -489,7 +493,6 @@ def adjust_training_strategy(model, args, epoch):
         if not p.requires_grad:
             continue
             
-        # 判断是否为需要低学习率保护的老兵模块
         is_veteran = any(k in name for k in ["transformer.decoder", "bbox_embed", "sted_embed", "query_embed"])
         no_decay = check_no_decay(name, p)
 
@@ -516,8 +519,8 @@ def adjust_training_strategy(model, args, epoch):
         optimizer = torch.optim.AdamW(param_dicts, weight_decay=0.0)
     
     print(f"  >>> Optimizer Re-built.")
-    print(f"      - TGSA/TGFM (New) : {len(new_decay)} matrices (decay), {len(new_no_decay)} biases/norms (no decay) | LR: {current_new_lr}")
-    print(f"      - TubeDETR (Base) : {len(veteran_decay)} matrices (decay), {len(veteran_no_decay)} biases/norms (no decay) | LR: {LR_FINETUNE}")
+    print(f"      - TGSA/TGFM/LoRA/Adapter (New) : LR = {current_new_lr}")
+    print(f"      - TubeDETR (Base)      : LR = {LR_FINETUNE}")
     
     return optimizer
 
@@ -668,30 +671,76 @@ def main(args):
     if args.load:
         print("loading from", args.load)
         checkpoint = torch.load(args.load, map_location="cpu", weights_only=False)
+        
+        # 1. 获取目标 state_dict
         if "model_ema" in checkpoint:
-            if (
-                args.num_queries < 100
-                and "query_embed.weight" in checkpoint["model_ema"]
-            ):  # initialize from the first object queries
-                checkpoint["model_ema"]["query_embed.weight"] = checkpoint["model_ema"][
-                    "query_embed.weight"
-                ][: args.num_queries]
-            if "transformer.time_embed.te" in checkpoint["model_ema"]:
-                del checkpoint["model_ema"]["transformer.time_embed.te"]
-            model_without_ddp.load_state_dict(checkpoint["model_ema"], strict=False)
+            state_dict_to_load = checkpoint["model_ema"]
         else:
-            if (
-                args.num_queries < 100 and "query_embed.weight" in checkpoint["model"]
-            ):  # initialize from the first object queries
-                checkpoint["model"]["query_embed.weight"] = checkpoint["model"][
-                    "query_embed.weight"
-                ][: args.num_queries]
-            if "transformer.time_embed.te" in checkpoint["model"]:
-                del checkpoint["model"]["transformer.time_embed.te"]
-            model_without_ddp.load_state_dict(checkpoint["model"], strict=False)
+            state_dict_to_load = checkpoint["model"]
+
+        # 2. [保留原有功能]
+        if args.num_queries < 100 and "query_embed.weight" in state_dict_to_load:
+            state_dict_to_load["query_embed.weight"] = state_dict_to_load["query_embed.weight"][: args.num_queries]
+            
+        if "transformer.time_embed.te" in state_dict_to_load:
+            del state_dict_to_load["transformer.time_embed.te"]
+
+        # 3. [完美修正]：严格限定只对 Encoder 的 self_attn 进行 LoRA 映射
+        if getattr(args, 'use_lora', False):
+            print("  >>> [LoRA] 执行权重键名映射 (仅限 Encoder)...")
+            mapped_state_dict = {}
+            for k, v in state_dict_to_load.items():
+                # 【核心修改点】：增加了 'encoder' in k 的判断，防止误伤 decoder
+                if 'encoder' in k and 'self_attn.' in k and 'lora' not in k:
+                    # print(k)
+                    new_k = k.replace('self_attn.', 'self_attn.mha.')
+                    mapped_state_dict[new_k] = v
+                else:
+                    mapped_state_dict[k] = v
+            state_dict_to_load = mapped_state_dict
+
+        if getattr(args, 'use_adapter', False):
+            print("  >>> [Adapter] 执行权重键名映射 (仅限 Encoder)...")
+            mapped_state_dict = {}
+            for k, v in state_dict_to_load.items():
+                # 只有 Encoder 的层，且不是新加的 adapter 参数才需要映射
+                if 'encoder' in k and 'adapter' not in k:
+                    if 'self_attn.' in k:
+                        new_k = k.replace('self_attn.', 'self_attn.mha.')
+                        mapped_state_dict[new_k] = v
+                    elif 'linear2.' in k:
+                        new_k = k.replace('linear2.', 'linear2.linear.')
+                        mapped_state_dict[new_k] = v
+                    else:
+                        mapped_state_dict[k] = v
+                else:
+                    mapped_state_dict[k] = v
+            state_dict_to_load = mapped_state_dict
+
+        # 4. 加载权重
+        msg = model_without_ddp.load_state_dict(state_dict_to_load, strict=False)
+        
+        # 打印调试信息，确保只新增了 LoRA 参数，没有把 Decoder 搞丢
+        if getattr(args, 'use_lora', False):
+            lora_missing = [k for k in msg.missing_keys if 'lora' in k]
+            other_missing = [k for k in msg.missing_keys if 'lora' not in k]
+            print(f"  >>> [LoRA] 成功加载! 新增 {len(lora_missing)} 个 LoRA 参数。")
+            if other_missing:
+                print(f"  >>> [警告] 发现其他未加载参数: {other_missing[:5]} ...")
+
+        # 打印调试信息，确保只新增了 Adapter 参数，没搞丢其他参数
+        if getattr(args, 'use_adapter', False):
+            adapter_missing = [k for k in msg.missing_keys if 'adapter' in k]
+            other_missing = [k for k in msg.missing_keys if 'adapter' not in k]
+            print(f"  >>> [Adapter] 成功加载! 新增 {len(adapter_missing)} 个 Adapter 参数。")
+            if other_missing:
+                print(f"  >>> [警告] 发现其他未加载参数: {other_missing[:5]} ...")
+
+        # 5. [保留原有功能]
         if "pretrained_resnet101_checkpoint.pth" in args.load:
             model_without_ddp.transformer._reset_temporal_parameters()
-        if args.ema:
+            
+        if getattr(args, 'ema', False):
             model_ema = deepcopy(model_without_ddp)
 
     # Used for resuming training from the checkpoint of a model. Used when training times-out or is pre-empted.

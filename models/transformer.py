@@ -31,7 +31,7 @@ class Transformer(nn.Module):
     def __init__(
         self,
         use_tgsa=False,
-        tgsa_layer=[3,5],
+        tgsa_layer=[3, 5],
         d_model=512,
         nhead=8,
         num_encoder_layers=6,

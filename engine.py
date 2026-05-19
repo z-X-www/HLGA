@@ -405,10 +405,10 @@ def evaluate(
             memory_cache=memory_cache,
         )
         # 假设你在 transformer_encoder 里把 alpha 设为了类属性，或者直接去拿参数
-        actual_model = model.module if hasattr(model, 'module') else model
-        alpha_layer4 = actual_model.transformer.encoder.layers[3].text_anchor.alpha.item()
-        alpha_layer6 = actual_model.transformer.encoder.layers[5].text_anchor.alpha.item()
-        print(f"Epoch {epoch} | Alpha_L4: {alpha_layer4:.5f} | Alpha_L6: {alpha_layer6:.5f}")
+        # actual_model = model.module if hasattr(model, 'module') else model
+        # alpha_layer4 = actual_model.transformer.encoder.layers[3].text_anchor.alpha.item()
+        # alpha_layer6 = actual_model.transformer.encoder.layers[5].text_anchor.alpha.item()
+        # print(f"Epoch {epoch} | Alpha_L4: {alpha_layer4:.5f} | Alpha_L6: {alpha_layer6:.5f}")
         # alpha_layer6 = actual_model.transformer.encoder.layers[5].text_adapter.alpha.item()
         # print(f"Epoch {epoch} | Alpha_L6: {alpha_layer6:.5f}")
         # if epoch == args.epochs - 1 or epoch == -1:
@@ -588,26 +588,26 @@ def evaluate(
             ubnormal_res = evaluator.summarize()
             if epoch == -1 or epoch == args.epochs - 1:# sted可视化
                 getcsv(args, ubnormal_res, "ubnormal")
-                plot_all_temporal_probability_curves(
-                    eval_out=ubnormal_res, 
-                    save_dir=f"{args.output_dir}/visualizations/all_temporal_curves"
-                    )
+                # plot_all_temporal_probability_curves(
+                #     eval_out=ubnormal_res, 
+                #     save_dir=f"{args.output_dir}/visualizations/all_temporal_curves"
+                #     )
         elif isinstance(evaluator, CHADEvaluator):
             chad_res = evaluator.summarize()
             if epoch == -1 or epoch == args.epochs - 1:
                 getcsv(args, chad_res, "chad")
-                plot_all_temporal_probability_curves(
-                    eval_out=chad_res, 
-                    save_dir=f"{args.output_dir}/visualizations/all_temporal_curves"
-                    )
+                # plot_all_temporal_probability_curves(
+                #     eval_out=chad_res, 
+                #     save_dir=f"{args.output_dir}/visualizations/all_temporal_curves"
+                #     )
         elif isinstance(evaluator, SHANGHAITECHEvaluator):
             shanghaitech_res = evaluator.summarize()
             if epoch == -1 or epoch == args.epochs - 1:
                 getcsv(args, shanghaitech_res, "shanghaitech")
-                plot_all_temporal_probability_curves(
-                    eval_out=shanghaitech_res, 
-                    save_dir=f"{args.output_dir}/visualizations/all_temporal_curves"
-                    )
+                # plot_all_temporal_probability_curves(
+                #     eval_out=shanghaitech_res, 
+                #     save_dir=f"{args.output_dir}/visualizations/all_temporal_curves"
+                #     )
     if epoch == -1 or epoch == args.epochs - 1:
         if shanghaitech_res is not None:
             vid_dir = Path(args.shanghaitech_vid_path)
@@ -627,15 +627,15 @@ def evaluate(
         else:
             print("error with not dataset")
         annotations = json.load(open(ann_file, "r"))
-        visualize_test(
-            dataset_name, 
-            current_resout["vid_metrics"],
-            current_resout["predictions"], 
-            current_resout["video_predictions"],
-            annotations, 
-            vid_dir, 
-            output_dir=f"{args.output_dir}/result_vis"
-        )
+        # visualize_test(
+        #     dataset_name, 
+        #     current_resout["vid_metrics"],
+        #     current_resout["predictions"], 
+        #     current_resout["video_predictions"],
+        #     annotations, 
+        #     vid_dir, 
+        #     output_dir=f"{args.output_dir}/result_vis"
+        # )
 
     # accumulate predictions from all images
 
